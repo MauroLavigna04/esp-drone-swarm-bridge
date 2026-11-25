@@ -1,0 +1,3 @@
+[submodule "esp-drone"]
+	path = esp-drone
+	url = https://github.com/MauroLavigna04/esp-drone.git
