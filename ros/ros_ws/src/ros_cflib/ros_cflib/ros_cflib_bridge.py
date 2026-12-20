@@ -2,11 +2,10 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from geometry_msgs.msg import Vector3
+from ros_cflib_interfaces.srv import Takeoff, Land
 
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
-# from cflib.crazyflie.syncCrazyflie import SyncCrazyflie
-# from cflib.crazyflie.commander import Commander
 
 from math import pi
 
@@ -17,27 +16,44 @@ class Ros_cflib_bridge(Node):
 
     def __init__(self):
         super().__init__('ros_cflib_bridge')
+        # Services
+        self.takeoff_srv = self.create_service(Takeoff, '/takeoff', self.handle_takeoff)
+        self.Land_srv = self.create_service(Land, 'land', self.handle_land)
+        # Topics
         self.subscription = self.create_subscription(
             Twist,
             '/cmd_vel',
             self.on_cmd_vel,
             10)
         self.subscription  # prevent unused variable warning
+        # Serpoints
+        self.setpoint = Twist(
+            linear=Vector3(x=0.0, y=0.0, z=0.0),
+            angular=Vector3(x=0.0, y=0.0, z=0.0)
+        )
+
         # cflib.crtp.init_drivers(enable_debug_driver=False)
         # self.scf = SyncCrazyflie(DRONE_URI, cf=Crazyflie(rw_cache="./cache"))
         # self.cf = Crazyflie(link=None, ro_cache=None, rw_cache=None)
         cflib.crtp.init_drivers()
         self.cf = Crazyflie(rw_cache="./cache")
-
         self.cf.connected.add_callback(self.on_connected)
         self.cf.fully_connected.add_callback(self.on_fully_connected)
+        self.cf.disconnected.add_callback(self.on_disconnected)
         self.cf.connection_failed.add_callback(self.on_connection_failed)
-
-        self.drone_pronto = False
+        self.conn_ready = False
+        self.takeoff = False
+        self.flying = False
         self.cf.open_link(DRONE_URI)
+
+        # sent current setpoint to drone (10Hz)
+        self.send_setpoint_timer = self.create_timer(0.1, self.send_setpoint)
+
 
 
     def on_cmd_vel(self, msg: Twist):
+        if self.flying:
+            self.setpoint = msg
         vx, vy, vz = msg.linear.x, msg.linear.y, msg.linear.z # m/s
         yawrate_rad = msg.angular.z # rad/s
         yawrate_deg = msg.angular.z *180/(pi) # deg/s
@@ -50,12 +66,13 @@ class Ros_cflib_bridge(Node):
             f"  yaw_rate: {yawrate_rad:.2f} rad/s, {yawrate_deg:.2f} deg/s"
         )
 
-        # Commander
-        # self.scf.cf.commander.send_velocity_world_setpoint(vx, vy, vz, yawrate_deg)
+        # if self.conn_ready:
+        #     self.get_logger().info("Comando inviato")
+        #     self.cf.commander.send_velocity_world_setpoint(vx, vy, vz, yawrate_deg)
 
-        if self.drone_pronto:
-            self.get_logger().info("Comando inviato")
-            self.cf.commander.send_velocity_world_setpoint(vx, vy, vz, yawrate_deg)
+    def send_setpoint(self):
+        if self.takeoff or self.flying:
+            self.cf.commander.send_velocity_world_setpoint(self.setpoint.linear.x, self.setpoint.linear.y, self.setpoint.linear.z, self.setpoint.angular.z*180/(pi))
 
 
     def on_connected(self, link_uri):
@@ -63,11 +80,80 @@ class Ros_cflib_bridge(Node):
 
     def on_fully_connected(self, link_uri):
         print(f"[2/2] Connesso e TOC ricevuta da {link_uri}!")
-        self.drone_pronto = True
+        self.conn_ready = True
     
+    def on_disconnected(self, link_uri):
+        print(f"[ERRORE] Disconnesso da {link_uri}!")
+        self.conn_ready = False
+        self.takeoff = False
+        self.flying = False
+
     def on_connection_failed(self, link_uri, msg):
         print(f"[ERRORE] Connessione UDP fallita: {msg}")
-        
+    
+
+    def handle_takeoff(self, request, response):
+        def stop_takeoff():
+            self.flying = True
+            self.takeoff = False
+            self.setpoint = Twist(
+                linear=Vector3(x=0.0, y=0.0, z=0.0),
+                angular=Vector3(x=0.0, y=0.0, z=0.0)
+            )
+            # Destroy timer
+            self.stop_takeoff_timer.cancel()
+            self.destroy_timer(self.stop_takeoff_timer)
+            self.stop_takeoff_timer = None
+
+        if self.conn_ready and not self.takeoff and not self.flying:
+            target_speed = request.height / request.duration
+            self.setpoint = Twist(
+                linear=Vector3(x=0.0, y=0.0, z=target_speed),
+                angular=Vector3(x=0.0, y=0.0, z=0.0)
+            )
+            self.takeoff = True
+            self.stop_takeoff_timer = self.create_timer(request.duration, stop_takeoff)
+            response.success = True
+            response.message = "Takeoff sequence started"
+        else:
+            response.success = False
+            if not self.conn_ready:
+                response.message = "Connection not established"
+            elif self.takeoff:
+                response.message = "Drone already taking off"
+            elif self.flying:
+                response.message = "Drone is already flying"
+
+
+        return response
+
+    def handle_land(self, request, response):
+        def stop_land():
+            self.setpoint = Twist(
+                linear=Vector3(x=0.0, y=0.0, z=0.0),
+                angular=Vector3(x=0.0, y=0.0, z=0.0)
+            )
+            self.cf.commander.send_stop_setpoint()
+            # Destroy timer
+            self.stop_landing_timer.cancel()
+            self.destroy_timer(self.stop_landing_timer)
+            self.stop_landing_timer = None
+
+        if self.flying:
+            self.setpoint = Twist(
+                linear=Vector3(x=0.0, y=0.0, z=-0.05),
+                angular=Vector3(x=0.0, y=0.0, z=0.0)
+            )
+            self.flying = False
+            self.stop_landing_timer = self.create_timer(request.max_duration, stop_land)
+            response.success = True
+            response.message = "Landing sequence started"
+        else:
+            response.success = False
+            response.message = "Drone not flying yet"
+
+        return response
+
 
 def main(args=None):
     rclpy.init(args=args)
