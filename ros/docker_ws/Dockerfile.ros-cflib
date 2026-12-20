@@ -1,7 +1,10 @@
 FROM ros:humble
-# RUN apt update && apt install ros-humble-turtlesim* -y
-# RUN apt update && install -y ros-humble-rqt-graph
-# RUN apt install -y wget
+# RUN apt update && install -y ros-jazzy-rqt-graph
+
 RUN apt-get update && apt-get install -y python3-pip
-COPY crazyflie-lib-python /opt/cflib
-RUN pip3 install /opt/cflib
+RUN git clone -b bee-c3lab https://github.com/c3lab/crazyflie-lib-python.git /opt/crazyflie-lib-python
+# RUN git clone https://github.com/bitcraze/crazyflie-lib-python.git /opt/crazyflie-lib-python
+RUN pip3 install --upgrade pip     
+RUN pip3 install /opt/crazyflie-lib-python
+
+WORKDIR /root/ros_workspace

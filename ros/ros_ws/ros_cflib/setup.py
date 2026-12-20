@@ -24,6 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            "ros_cflib_bridge = ros_cflib.ros_cflib_bridge:main"
         ],
     },
 )
