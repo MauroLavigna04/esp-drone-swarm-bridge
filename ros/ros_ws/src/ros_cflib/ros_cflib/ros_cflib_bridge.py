@@ -8,9 +8,21 @@ import cflib.crtp
 from cflib.crazyflie import Crazyflie
 
 from math import pi
+from enum import auto, Flag
 
 #DRONE_URI = "udp://192.168.43.42:2390"
 DRONE_URI = "udp://192.168.1.237:19850"
+
+
+class DroneState(Flag):
+    DISCONNECTED = auto()
+    IDLE = auto()
+    TAKEOFF = auto()
+    FLYING = auto()
+    LAND = auto()
+    CRASHED = auto()
+    STOPPED = auto()
+
 
 class Ros_cflib_bridge(Node):
 
@@ -41,9 +53,7 @@ class Ros_cflib_bridge(Node):
         self.cf.fully_connected.add_callback(self.on_fully_connected)
         self.cf.disconnected.add_callback(self.on_disconnected)
         self.cf.connection_failed.add_callback(self.on_connection_failed)
-        self.conn_ready = False
-        self.takeoff = False
-        self.flying = False
+        self._state = DroneState.DISCONNECTED
         self.cf.open_link(DRONE_URI)
 
         # sent current setpoint to drone (10Hz)
@@ -52,7 +62,7 @@ class Ros_cflib_bridge(Node):
 
 
     def on_cmd_vel(self, msg: Twist):
-        if self.flying:
+        if self._state is DroneState.FLYING:
             self.setpoint = msg
         vx, vy, vz = msg.linear.x, msg.linear.y, msg.linear.z # m/s
         yawrate_rad = msg.angular.z # rad/s
@@ -71,7 +81,7 @@ class Ros_cflib_bridge(Node):
         #     self.cf.commander.send_velocity_world_setpoint(vx, vy, vz, yawrate_deg)
 
     def send_setpoint(self):
-        if self.takeoff or self.flying:
+        if self._state in (DroneState.TAKEOFF, DroneState.FLYING, DroneState.LAND):
             self.cf.commander.send_velocity_world_setpoint(self.setpoint.linear.x, self.setpoint.linear.y, self.setpoint.linear.z, self.setpoint.angular.z*180/(pi))
 
 
@@ -80,22 +90,20 @@ class Ros_cflib_bridge(Node):
 
     def on_fully_connected(self, link_uri):
         print(f"[2/2] Connesso e TOC ricevuta da {link_uri}!")
-        self.conn_ready = True
+        self._state = DroneState.IDLE
     
     def on_disconnected(self, link_uri):
         print(f"[ERRORE] Disconnesso da {link_uri}!")
-        self.conn_ready = False
-        self.takeoff = False
-        self.flying = False
+        self._state = DroneState.DISCONNECTED
 
     def on_connection_failed(self, link_uri, msg):
         print(f"[ERRORE] Connessione UDP fallita: {msg}")
+        self._state = DroneState.DISCONNECTED
     
 
     def handle_takeoff(self, request, response):
         def stop_takeoff():
-            self.flying = True
-            self.takeoff = False
+            self._state = DroneState.FLYING
             self.setpoint = Twist(
                 linear=Vector3(x=0.0, y=0.0, z=0.0),
                 angular=Vector3(x=0.0, y=0.0, z=0.0)
@@ -105,30 +113,34 @@ class Ros_cflib_bridge(Node):
             self.destroy_timer(self.stop_takeoff_timer)
             self.stop_takeoff_timer = None
 
-        if self.conn_ready and not self.takeoff and not self.flying:
+        if self._state is DroneState.IDLE:
             target_speed = request.height / request.duration
             self.setpoint = Twist(
                 linear=Vector3(x=0.0, y=0.0, z=target_speed),
                 angular=Vector3(x=0.0, y=0.0, z=0.0)
             )
-            self.takeoff = True
+            self._state = DroneState.TAKEOFF
             self.stop_takeoff_timer = self.create_timer(request.duration, stop_takeoff)
             response.success = True
             response.message = "Takeoff sequence started"
         else:
             response.success = False
-            if not self.conn_ready:
-                response.message = "Connection not established"
-            elif self.takeoff:
-                response.message = "Drone already taking off"
-            elif self.flying:
-                response.message = "Drone is already flying"
-
+            match self._state:
+                case DroneState.DISCONNECTED:
+                    response.message = "Connection not established"
+                case DroneState.TAKEOFF:
+                    response.message = "Drone already taking off"
+                case DroneState.LAND:
+                    response.message = "Drone already landing"
+                case DroneState.FLYING:
+                    response.message = "Drone is already flying"
 
         return response
 
     def handle_land(self, request, response):
         def stop_land():
+            self._state = DroneState.STOPPED
+            # self._state = DroneState.IDLE
             self.setpoint = Twist(
                 linear=Vector3(x=0.0, y=0.0, z=0.0),
                 angular=Vector3(x=0.0, y=0.0, z=0.0)
@@ -139,18 +151,26 @@ class Ros_cflib_bridge(Node):
             self.destroy_timer(self.stop_landing_timer)
             self.stop_landing_timer = None
 
-        if self.flying:
+        if self._state is DroneState.FLYING:
             self.setpoint = Twist(
                 linear=Vector3(x=0.0, y=0.0, z=-0.05),
                 angular=Vector3(x=0.0, y=0.0, z=0.0)
             )
-            self.flying = False
+            self._state = DroneState.LAND
             self.stop_landing_timer = self.create_timer(request.max_duration, stop_land)
             response.success = True
             response.message = "Landing sequence started"
         else:
             response.success = False
-            response.message = "Drone not flying yet"
+            match self._state:
+                case DroneState.DISCONNECTED:
+                    response.message = "Connection not established"
+                case DroneState.TAKEOFF:
+                    response.message = "Drone already taking off"
+                case DroneState.LAND:
+                    response.message = "Drone already landing"
+                case DroneState.IDLE:
+                    response.message = "Drone not flying yet"
 
         return response
 
